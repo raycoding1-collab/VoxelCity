@@ -4,170 +4,657 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Voxel City</title>
-<meta name="claude:search" content="A 3D voxel city that builds itself in under ten seconds, with every block falling from the sky and bouncing into place. Roads, colourful buildings with lit windows, parks and trees stack up while the camera circles the city. Click or press R to replay the build. Similar to a toy block or LEGO-style city animation.">
+<meta name="claude:search" content="A 3D voxel city on a floating sky island that builds itself in under ten seconds, every block falling from the sky and squashing into place. Golden-hour light, rocky underside with glowing crystals and hanging vines, a waterfall, a windmill, downtown towers with lit windows, houses, parks, and cars driving the streets above a sea of clouds. Drag to orbit and press Rebuild to replay. Similar to a toy-block or diorama city animation.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;600&display=swap" rel="stylesheet">
 <style>
-  html,body{margin:0;height:100%;overflow:hidden;background:#9fd3ff;font-family:system-ui,sans-serif}
-  #hud{position:fixed;left:16px;bottom:14px;color:#fff;font-size:14px;text-shadow:0 1px 3px #0006;user-select:none}
+  /* VOICE: a calm, cinematic toy diorama at golden hour.
+     IDEA: a tabletop model city that assembles itself in the sky.
+     PICTURE: the floating island fills the whole screen; the interface stays out of the way.
+     COLOUR and TYPE: peach and indigo sky, warm sun, lit windows; Outfit in white.
+     LAYOUT: title top-left, live build counter bottom-left, Rebuild bottom-right. */
+  html,body{margin:0;height:100%;overflow:hidden;background:#e9a991}
+  canvas{display:block;width:100vw;height:100vh;touch-action:none;outline:none}
+  .hud{position:fixed;left:max(20px,4vw);color:#fff;font-family:Outfit,system-ui,sans-serif;text-shadow:0 1px 14px rgba(70,35,70,.45);pointer-events:none}
+  .top{top:max(18px,3.5vh)}
+  h1{margin:0;font-weight:600;font-size:clamp(30px,4.2vw,48px);line-height:1.05}
+  .top p{margin:6px 0 0;font-size:16px;opacity:.92}
+  .bottom{bottom:max(18px,3vh);right:150px}
+  #stat{font-size:17px;font-variant-numeric:tabular-nums}
+  .hint{font-size:13px;opacity:.8;margin-top:4px}
+  #replay{position:fixed;right:max(20px,4vw);bottom:max(18px,3vh);min-height:44px;padding:0 22px;border-radius:22px;border:1px solid rgba(255,255,255,.6);background:rgba(255,255,255,.16);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);color:#fff;font:600 15px Outfit,system-ui,sans-serif;cursor:pointer}
+  #replay:hover{background:rgba(255,255,255,.3)}
+  #replay:focus-visible{outline:2px solid #fff;outline-offset:3px}
 </style>
-<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js"}}</script>
+<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}</script>
 </head>
 <body>
-<div id="hud">Click or press R to rebuild</div>
+<header class="hud top"><h1>Sky Island</h1><p>A voxel city that builds itself from falling blocks</p></header>
+<div class="hud bottom"><div id="stat">Loading…</div><div class="hint">Drag to orbit · scroll to zoom · R to rebuild</div></div>
+<button id="replay" type="button">Rebuild</button>
 <script type="module">
 import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+{
+// ---------- random & noise ----------
+let seed = 20261208;
+const rnd = () => { seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+const pick = a => a[Math.floor(rnd() * a.length)];
+const range = (a, b) => a + rnd() * (b - a);
+const irange = (a, b) => Math.floor(range(a, b + 1));
+const hash = (x, z) => { let h = Math.imul(x | 0, 374761393) + Math.imul(z | 0, 668265263) | 0; h = Math.imul(h ^ h >>> 13, 1274126177); return ((h ^ h >>> 16) >>> 0) / 4294967296; };
+const noise = (x, z) => {
+  const xi = Math.floor(x), zi = Math.floor(z), xf = x - xi, zf = z - zi, u = xf * xf * (3 - 2 * xf), v = zf * zf * (3 - 2 * zf);
+  const a = hash(xi, zi), b = hash(xi + 1, zi), c = hash(xi, zi + 1), d = hash(xi + 1, zi + 1);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+};
+const fbm = (x, z) => noise(x, z) * 0.55 + noise(x * 2.03 + 17, z * 2.03 + 9) * 0.3 + noise(x * 4.1 + 3, z * 4.1 + 41) * 0.15;
+const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+const _ca = new THREE.Color(), _cb = new THREE.Color();
+const mixHex = (h1, h2, t) => _ca.setHex(h1).lerp(_cb.setHex(h2), t).getHex();
 
-const DURATION = 8.5;          // whole build finishes in under 10 s
-const FALL = 0.9;              // seconds each voxel spends falling
-const DROP = 45;               // fall height
+// ---------- timing (seconds) ----------
+const FALL = 0.95, DROP = 70;
+const T = { top: 1.85, build: 2.85, floor: 0.105, props: 5.6, cars: 7.2, water: 7.1, mill: 6.6 };
+const fT = (y, bd) => T.build + bd + (y - 1) * T.floor + rnd() * 0.15;
 
-const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x9fd3ff);
-scene.fog = new THREE.Fog(0x9fd3ff, 90, 180);
-const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 500);
-const renderer = new THREE.WebGLRenderer({ antialias: true });
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+// ---------- voxel world ----------
+class World {
+  constructor() { this.m = new Map(); }
+  k(x, y, z) { return ((x + 200) * 1024 + (y + 512)) * 512 + (z + 200); }
+  set(x, y, z, c, t, o = {}) { this.m.set(this.k(x, y, z), { x, y, z, c, t, glow: o.glow || 0, keep: !!o.keep }); }
+  has(x, y, z) { return this.m.has(this.k(x, y, z)); }
+}
+let world;
+const NB4 = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+const NB6 = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+
+const GRASS = [0x7cb84f, 0x6fae47, 0x86c15a, 0x74b04a];
+const grassCol = (x, z) => GRASS[Math.floor(hash(x * 3 + 1, z * 3 - 2) * 4)];
+const WARM = [0xffcf7a, 0xffd99a, 0xffc265];
+
+function makeColumns(radiusFn, depthFn, ext) {
+  const cols = new Map();
+  for (let x = -ext; x <= ext; x++) for (let z = -ext; z <= ext; z++) {
+    const d = Math.hypot(x, z), Rr = radiusFn(x, z);
+    if (d > Rr) continue;
+    const u = d / Rr;
+    cols.set(x * 1000 + z, { x, z, d, u, Rr, depth: depthFn(x, z, u), moss: 1 + Math.floor(hash(x + 7, z - 3) * 5) });
+  }
+  for (const c of cols.values()) c.edge = NB4.some(([dx, dz]) => !cols.has((c.x + dx) * 1000 + c.z + dz));
+  return cols;
+}
+function rockColor(c, dd) {
+  const { x, z } = c;
+  if (c.edge && dd <= c.moss) return hash(x * 7 + dd, z * 3) < 0.5 ? 0x4f7d3a : 0x5f8f42;
+  if (dd === 1) return 0x6a4630;
+  if (dd <= 3) return hash(x + dd * 13, z) < 0.5 ? 0x7d5a3c : 0x735036;
+  const band = Math.floor((dd + noise(x * 0.15, z * 0.15) * 5) / 3) % 4;
+  return mixHex([0x9a8a7f, 0x86786f, 0xa39282, 0x7a6d6c][band], 0x4b4560, Math.min(1, dd / 40));
+}
+function emitUnderside(cols, tFn) {
+  for (const c of cols.values()) {
+    let nmin = Infinity;
+    for (const [dx, dz] of NB4) { const o = cols.get((c.x + dx) * 1000 + c.z + dz); nmin = Math.min(nmin, o ? o.depth : 0); }
+    for (let dd = 1; dd <= c.depth; dd++) {
+      if (dd !== c.depth && dd <= nmin) continue;
+      world.set(c.x, -dd, c.z, rockColor(c, dd), tFn(-dd), { keep: true });
+    }
+    if (c.edge && hash(c.x + 3, c.z + 9) < 0.32) {
+      const len = 1 + Math.floor(hash(c.x, c.z + 5) * 5);
+      for (let i = 1; i <= len; i++) world.set(c.x, -c.depth - i, c.z, i === len ? 0x7aa64e : 0x4c7a37, tFn(-c.depth - i), { keep: true });
+    } else if (!c.edge && c.u < 0.85 && hash(c.x * 5 + 1, c.z * 5 + 2) < 0.014) {
+      const col = hash(c.x, c.z) < 0.5 ? 0x6fe9ff : 0xc08cff, len = 1 + Math.floor(hash(c.z, c.x) * 3);
+      for (let i = 0; i <= len; i++) world.set(c.x, -c.depth - i, c.z, col, tFn(-c.depth - i), { keep: true, glow: 2.4 - i * 0.3 });
+    }
+  }
+}
+
+// ---------- props ----------
+function roundTree(x, z, y0, t, size = 1) {
+  const th = size > 1 ? 3 : 2;
+  for (let y = 1; y <= th; y++) world.set(x, y0 + y, z, 0x7a5233, t + y * 0.05);
+  const r = size > 1 ? 2.2 : 1.5, cy = y0 + th + (size > 1 ? 2 : 1), R = Math.ceil(r);
+  const pal = rnd() < 0.18 ? [0xe08a3a, 0xd2702e, 0xeaa64a] : [0x5f9e3e, 0x6aab45, 0x4f8e36, 0x79b84c];
+  for (let dx = -R; dx <= R; dx++) for (let dy = -R; dy <= R; dy++) for (let dz = -R; dz <= R; dz++)
+    if (dx * dx + dy * dy * 1.3 + dz * dz <= r * r + 0.3) world.set(x + dx, cy + dy, z + dz, pick(pal), t + 0.2 + (dy + R) * 0.06);
+}
+function pine(x, z, y0, t) {
+  world.set(x, y0 + 1, z, 0x6b4a2e, t); world.set(x, y0 + 2, z, 0x6b4a2e, t + 0.05);
+  [[3, 2], [4, 2], [5, 1], [6, 1], [7, 0]].forEach(([yo, r], li) => {
+    for (let dx = -r; dx <= r; dx++) for (let dz = -r; dz <= r; dz++)
+      if (Math.abs(dx) + Math.abs(dz) <= r + (li === 0 ? 1 : 0) - (li === 1 ? 1 : 0)) world.set(x + dx, y0 + yo, z + dz, pick([0x2f6b40, 0x3e7a4a, 0x356f45]), t + 0.15 + li * 0.07);
+  });
+}
+
+// ---------- buildings ----------
+const STYLES = [
+  { frame: 0xd9dde2, glass: [0x3f6f92, 0x4a7fa3, 0x355f80], band: 4 },
+  { frame: 0xdcccb0, glass: [0x2f4a62, 0x37546d], cols: true },
+  { frame: 0x454a57, glass: [0x2a3c52, 0x324861], cols: true, lit: 0.26 },
+  { frame: 0xc9876a, glass: [0x2e4a60, 0x37566e], band: 3, cols: true },
+  { frame: 0xeef0f2, glass: [0x5a8fb0, 0x4c809f], stripe: true },
+];
+const perimIndex = (x, z, ax, az, ex, ez) => (ex && !ez) ? z - az : x - ax;
+
+function tower(x0, z0, w, d, H, bd, opt = {}) {
+  const st = opt.style || pick(STYLES), litP = st.lit || 0.15, crown = rnd() < 0.45;
+  const sb = (w >= 5 && d >= 5 && H > 14) ? Math.floor(H * 0.68) : Infinity;
+  for (let y = 1; y <= H; y++) {
+    const ins = y > sb ? 1 : 0, ax = x0 + ins, az = z0 + ins, bx = x0 + w - 1 - ins, bz = z0 + d - 1 - ins;
+    const t = fT(y, bd), mid = Math.floor((bx - ax) / 2);
+    for (let x = ax; x <= bx; x++) for (let z = az; z <= bz; z++) {
+      const ex = x === ax || x === bx, ez = z === az || z === bz;
+      if (y === H) { world.set(x, y, z, 0x6d7178, t); continue; }
+      if (!ex && !ez) continue;
+      const i = perimIndex(x, z, ax, az, ex, ez);
+      let col, glow = 0;
+      if (ex && ez) col = st.frame;
+      else if (y === sb) col = st.frame;
+      else if (y <= 2) {
+        if (y === 1 && z === az && x - ax === mid) col = 0x1c2229;
+        else if (rnd() < 0.5) { col = 0xffd08a; glow = 1.6; } else col = 0x22303d;
+      }
+      else if (st.band && y % st.band === 0) col = st.frame;
+      else if (st.cols && i % 2 === 0) col = st.frame;
+      else if (st.stripe && i % 3 === 0) col = st.frame;
+      else if (crown && y >= H - 2) { col = 0xbfe6ff; glow = 1.9; }
+      else if (rnd() < litP) { col = pick(WARM); glow = 2.1; }
+      else col = pick(st.glass);
+      world.set(x, y, z, col, t, { glow });
+    }
+  }
+  const ins = H > sb ? 1 : 0, ax = x0 + ins, az = z0 + ins, bx = x0 + w - 1 - ins, bz = z0 + d - 1 - ins, tp = fT(H + 1, bd);
+  for (let x = ax; x <= bx; x++) for (let z = az; z <= bz; z++) if (x === ax || x === bx || z === az || z === bz) world.set(x, H + 1, z, st.frame, tp);
+  if (opt.spire) {
+    const cx = ax + Math.floor((bx - ax) / 2), cz = az + Math.floor((bz - az) / 2);
+    for (let y = H + 1; y <= H + 7; y++) world.set(cx, y, cz, 0xc8ccd2, fT(y, bd));
+    world.set(cx, H + 8, cz, 0xff4a3a, fT(H + 8, bd), { glow: 5 });
+  } else if (bx - ax >= 3 && bz - az >= 3) {
+    const ux = ax + 1 + Math.floor(rnd() * (bx - ax - 2)), uz = az + 1 + Math.floor(rnd() * (bz - az - 2));
+    world.set(ux, H + 1, uz, 0x9aa0a8, tp);
+  }
+}
+
+const BRICK = [0xb5654a, 0xa8573f, 0xc47d5a, 0x9b6b55, 0xd6b48c, 0xc9a27a, 0x8f6f62];
+function midrise(x0, z0, w, d, H, bd, shop) {
+  const wall = pick(BRICK), trim = 0xeadfcb, ax = x0, az = z0, bx = x0 + w - 1, bz = z0 + d - 1, mid = Math.floor((w - 1) / 2);
+  for (let y = 1; y <= H; y++) {
+    const t = fT(y, bd);
+    for (let x = ax; x <= bx; x++) for (let z = az; z <= bz; z++) {
+      const ex = x === ax || x === bx, ez = z === az || z === bz;
+      if (y === H) { world.set(x, y, z, (ex || ez) ? trim : 0x7d746c, t); continue; }
+      if (!ex && !ez) continue;
+      const i = perimIndex(x, z, ax, az, ex, ez);
+      let col = wall, glow = 0;
+      if (ex && ez) col = wall;
+      else if (y === 1 && z === az && x - ax === mid) col = 0x3b2a20;
+      else if (y === 1 && shop && z === az) { col = pick(WARM); glow = 1.7; }
+      else if (i % 2 === 1 && y > 1) { if (rnd() < 0.22) { col = pick(WARM); glow = 2; } else col = pick([0x2f3e4f, 0x364a5d]); }
+      world.set(x, y, z, col, t, { glow });
+    }
+  }
+  if (shop) { const ac = pick([0xe05a47, 0x2f7f6f, 0x3d6fb6, 0xe0a23a]); for (let x = ax; x <= bx; x++) world.set(x, 2, az - 1, (x & 1) ? ac : 0xf4efe6, fT(2, bd)); }
+  if (rnd() < 0.55 && w >= 4 && d >= 4) {
+    const tx = ax + 1 + Math.floor(rnd() * (w - 3)), tz = az + 1 + Math.floor(rnd() * (d - 3)), tb = H + 1;
+    world.set(tx, tb, tz, 0x4a3b30, fT(tb, bd)); world.set(tx + 1, tb, tz + 1, 0x4a3b30, fT(tb, bd));
+    for (let dx = 0; dx <= 1; dx++) for (let dz = 0; dz <= 1; dz++) { world.set(tx + dx, tb + 1, tz + dz, 0x8b5a3c, fT(tb + 1, bd)); world.set(tx + dx, tb + 2, tz + dz, 0x9a6844, fT(tb + 2, bd)); }
+  }
+}
+
+const WALLS = [0xf1e6d2, 0xe8d3b0, 0xcfe0e8, 0xf3d1c4, 0xdbe7cf, 0xf6e7a8];
+const ROOFS = [0xb5483b, 0x5a6e8c, 0x7d4b3a, 0x3f6a52, 0x8c5a7a, 0xc0703e];
+function house(px, pz, bd) {
+  const d = rnd() < 0.5 ? 3 : 4, ox = px + (rnd() < 0.5 ? 0 : 1), oz = pz + (d === 3 && rnd() < 0.5 ? 1 : 0);
+  const wall = pick(WALLS), roof = pick(ROOFS);
+  for (let y = 1; y <= 2; y++) for (let x = ox; x < ox + 3; x++) for (let z = oz; z < oz + d; z++) {
+    const ex = x === ox || x === ox + 2, ez = z === oz || z === oz + d - 1;
+    if (!ex && !ez) continue;
+    let col = wall, glow = 0;
+    const midX = x === ox + 1 && ez, midZ = ex && !ez && z === oz + Math.floor(d / 2);
+    if (y === 1 && z === oz && x === ox + 1) col = 0x6b4630;
+    else if ((y === 2 && midX) || midZ) { if (rnd() < 0.35) { col = pick(WARM); glow = 1.9; } else col = 0x34495e; }
+    world.set(x, y, z, col, fT(y, bd), { glow });
+  }
+  for (let x = ox; x < ox + 3; x++) for (let z = oz; z < oz + d; z++) {
+    const gable = x === ox + 1 && (z === oz || z === oz + d - 1);
+    world.set(x, 3, z, gable ? wall : roof, fT(3, bd));
+    if (x === ox + 1) world.set(x, 4, z, mixHex(roof, 0xffffff, 0.12), fT(4, bd));
+  }
+  world.set(ox, 4, oz + d - 1, 0x8a5a45, fT(4, bd)); world.set(ox, 5, oz + d - 1, 0x8a5a45, fT(5, bd));
+  for (let k = 0; k < 2; k++) {
+    const x = px + Math.floor(rnd() * 4), z = pz + Math.floor(rnd() * 4);
+    if (x >= ox && x < ox + 3 && z >= oz && z < oz + d) continue;
+    world.set(x, 1, z, rnd() < 0.3 ? pick([0xe86a8f, 0xf2d14b, 0xb98ce8]) : 0x4f8f3a, T.props + rnd() * 0.8);
+  }
+}
+const bush = (x, z) => world.set(x, 1, z, pick([0x4f8f3a, 0x5d9c42]), T.props + rnd() * 0.8);
+
+// ---------- the city layout ----------
+const L = [-26, -13, 0, 13, 26];
+const BT = [['houses', 'shops', 'mid', 'houses'], ['mid', 'downtown', 'park', 'shops'], ['shops', 'downtown', 'downtown', 'mid'], ['houses', 'mid', 'shops', 'houses']];
+const roadOff = v => { for (const c of L) if (Math.abs(v - c) <= 1) return v - c; return null; };
+function cityTile(x, z) {
+  const r = Math.hypot(x, z);
+  if (r <= 3.6) return Math.round(r) % 2 ? 0xdccfb6 : 0xcbb99c;
+  const ox = roadOff(x), oz = roadOff(z);
+  if (ox !== null && oz !== null) return 0x3d4048;
+  if (ox !== null || oz !== null) {
+    const along = ox !== null ? z : x, off = ox !== null ? ox : oz;
+    const near = L.reduce((b, c) => Math.abs(along - c) < Math.abs(along - b) ? c : b, L[0]);
+    if (Math.abs(along - near) === 2 && off !== 0) return 0xecebe4;
+    if (off === 0 && ((along % 4) + 4) % 4 < 2) return 0xe8c04a;
+    return hash(x, z) < 0.5 ? 0x3d4048 : 0x42454d;
+  }
+  const bi = Math.floor((x + 26) / 13), bj = Math.floor((z + 26) / 13), lx = x - (-24 + 13 * bi), lz = z - (-24 + 13 * bj);
+  if (lx === 0 || lx === 9 || lz === 0 || lz === 9) return (x + z) & 1 ? 0xd6cdbd : 0xcdc3b2;
+  const ty = BT[bj][bi];
+  if (ty === 'downtown' || ty === 'mid' || ty === 'shops') return hash(x * 3, z * 5) < 0.5 ? 0xbfb7aa : 0xb8afa1;
+  return grassCol(x, z);
+}
+
+const MILL = { x: -37, z: -8 }, POND = { x: 34, z: 0 };
+function buildMain() {
+  world = new World();
+  const radiusAt = (x, z) => { const a = Math.atan2(z, x); return 46 + 2.2 * Math.sin(3 * a + 0.7) + 1.6 * Math.sin(5 * a + 2.1) + (noise(Math.cos(a) * 2.5 + 10, Math.sin(a) * 2.5 + 10) - 0.5) * 4; };
+  const depthAt = (x, z, u) => {
+    let dep = (3 + (1 - u ** 1.8) * 27) * (0.78 + 0.45 * fbm(x * 0.07 + 5, z * 0.07 + 5));
+    const n = noise(x * 0.3 + 50, z * 0.3 + 50); if (n > 0.68 && u < 0.85) dep += (n - 0.68) * 40;
+    return Math.max(2, Math.round(dep));
+  };
+  const cols = makeColumns(radiusAt, depthAt, 52);
+  let minY = 0; for (const c of cols.values()) minY = Math.min(minY, -c.depth); minY -= 5;
+  emitUnderside(cols, y => 0.05 + ((y - minY) / (-1 - minY)) * 1.65 + rnd() * 0.25);
+
+  // surface
+  for (const c of cols.values()) {
+    const { x, z } = c, tt = T.top + c.u * 0.75 + hash(x + 11, z - 4) * 0.2;
+    if (Math.abs(x) <= 27 && Math.abs(z) <= 27) { world.set(x, 0, z, cityTile(x, z), tt); c.city = true; continue; }
+    const pd = Math.hypot(x - POND.x, z - POND.z), stream = x >= POND.x && Math.abs(z) <= 1;
+    if (pd <= 2.6 || stream) { world.set(x, 0, z, 0x4fa6cf, tt); continue; }
+    if (pd <= 3.7 || (x > POND.x && Math.abs(z) === 2)) { world.set(x, 0, z, 0xe0c98f, tt); continue; }
+    const sq = Math.max(Math.abs(x), Math.abs(z)), s = smooth(28, 32, sq) * (1 - smooth(c.Rr - 5, c.Rr - 1.5, c.d));
+    let hh = Math.max(0, Math.floor(fbm(x * 0.09, z * 0.09) * 6 * s - 1));
+    if ((x > 29 && Math.abs(z) <= 5) || Math.hypot(x - MILL.x, z - MILL.z) < 4.5) hh = 0;
+    for (let y = 0; y <= hh; y++) world.set(x, y, z, y === hh ? grassCol(x, z) : 0x8a6a46, tt + y * 0.12);
+    c.top = hh;
+  }
+  let edge = Infinity;
+  for (let z = -1; z <= 1; z++) { let m = 0; for (let x = 30; x < 60; x++) if (cols.has(x * 1000 + z)) m = x; edge = Math.min(edge, m); }
+
+  // blocks
+  for (let bi = 0; bi < 4; bi++) for (let bj = 0; bj < 4; bj++) {
+    const bx = -24 + 13 * bi, bz = -24 + 13 * bj, bd = Math.hypot(bx + 4.5, bz + 4.5) / 32 * 0.7, ty = BT[bj][bi];
+    if (ty === 'downtown') {
+      const v = (bi === 1 && bj === 1) ? 'spire' : pick(['quad', 'pair', 'single']);
+      if (v === 'spire') tower(bx + 2, bz + 2, 6, 6, 30, bd, { spire: true, style: STYLES[0] });
+      else if (v === 'single') tower(bx + 2, bz + 2, 6, 6, irange(19, 25), bd);
+      else if (v === 'pair') { tower(bx + 1, bz + 1, 4, 5, irange(16, 24), bd); tower(bx + 5, bz + 3, 4, 6, irange(11, 19), bd); }
+      else { [[1, 1], [6, 1], [1, 6], [6, 6]].forEach(([a, b]) => tower(bx + a, bz + b, 3, 3, irange(9, 22), bd)); bush(bx + 4, bz + 4); bush(bx + 5, bz + 5); }
+    } else if (ty === 'mid') {
+      midrise(bx + 1, bz + 1, 8, 4, irange(5, 9), bd, rnd() < 0.5);
+      midrise(bx + 1, bz + 5, 8, 4, irange(4, 8), bd, false);
+    } else if (ty === 'shops') {
+      midrise(bx + 1, bz + 1, 4, 6, irange(3, 5), bd, true);
+      midrise(bx + 5, bz + 1, 4, 6, irange(3, 6), bd, true);
+      for (let k = 0; k < 4; k++) bush(bx + 1 + Math.floor(rnd() * 8), bz + 7 + Math.floor(rnd() * 2));
+    } else if (ty === 'houses') {
+      [[1, 1], [5, 1], [1, 5], [5, 5]].forEach(([a, b]) => house(bx + a, bz + b, bd));
+    } else if (ty === 'park') {
+      const tt = T.top + 0.5;
+      for (let l = 1; l <= 8; l++) { world.set(bx + 4, 0, bz + l, 0xd8c39a, tt); world.set(bx + l, 0, bz + 4, 0xd8c39a, tt); }
+      for (let a = 6; a <= 8; a++) for (let b = 6; b <= 8; b++) world.set(bx + a, 0, bz + b, 0x4fa6cf, tt);
+      roundTree(bx + 2, bz + 2, 0, T.props + rnd() * 0.6); roundTree(bx + 2, bz + 7, 0, T.props + rnd() * 0.6); roundTree(bx + 7, bz + 2, 0, T.props + rnd() * 0.6);
+      [[6, 5], [5, 7], [1, 5]].forEach(([a, b]) => world.set(bx + a, 1, bz + b, pick([0xe86a8f, 0xf2d14b, 0xb98ce8]), T.props + rnd()));
+    }
+    for (const [a, b] of [[0, 0], [9, 0], [0, 9], [9, 9]]) {
+      const x = bx + a, z = bz + b; if (Math.hypot(x, z) < 4.5) continue;
+      const t = T.props + 0.3 + rnd() * 0.8;
+      world.set(x, 1, z, 0x3a3d44, t); world.set(x, 2, z, 0x3a3d44, t + 0.06); world.set(x, 3, z, 0xffd28a, t + 0.12, { glow: 1.9 });
+    }
+  }
+
+  // fountain plaza
+  const tF = T.props + 0.6;
+  for (let x = -3; x <= 3; x++) for (let z = -3; z <= 3; z++) {
+    const r = Math.hypot(x, z);
+    if (r > 1.5 && r <= 2.6) world.set(x, 1, z, 0xe7dcc8, tF + rnd() * 0.2);
+    else if (r <= 1.5) world.set(x, 1, z, 0x6cc3e0, tF + 0.3);
+  }
+  world.set(0, 2, 0, 0xe7dcc8, tF + 0.4); world.set(0, 3, 0, 0xa8e6f5, tF + 0.5, { glow: 2.2 });
+
+  // windmill
+  for (let y = 1; y <= 8; y++) for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+    const x = MILL.x + dx, z = MILL.z + dz, t = T.props + 0.2 + y * 0.09;
+    if (y <= 6) {
+      let col = 0xece3cf, glow = 0;
+      if (dx === 1 && dz === 0 && y === 1) col = 0x6b4630;
+      else if (dx === 1 && dz === 0 && y === 4) { col = 0xffd08a; glow = 1.9; }
+      else if (y === 6) col = 0xd8ccb4;
+      world.set(x, y, z, col, t, { glow });
+    } else if (y === 7 || (dx === 0 && dz === 0)) world.set(x, y, z, 0x9c4a3a, t);
+  }
+
+  // countryside around the city
+  const placed = [];
+  const free = (x, z, r) => placed.every(p => (p[0] - x) ** 2 + (p[1] - z) ** 2 >= r * r);
+  for (const c of cols.values()) {
+    const { x, z } = c;
+    if (c.city || c.top === undefined || c.d > c.Rr - 3 || Math.max(Math.abs(x), Math.abs(z)) <= 28.5) continue;
+    if ((x > 29 && Math.abs(z) <= 5) || Math.hypot(x - MILL.x, z - MILL.z) < 5) continue;
+    const forest = fbm(x * 0.11 + 30, z * 0.11 + 30), h = hash(x * 13 + 5, z * 7 + 1);
+    if (h < 0.025 + Math.max(0, forest - 0.48) * 0.6 && free(x, z, 3.2)) {
+      placed.push([x, z]); const t = T.props + rnd() * 1.1;
+      if (rnd() < 0.5) pine(x, z, c.top, t); else roundTree(x, z, c.top, t, rnd() < 0.4 ? 2 : 1);
+    } else if (h > 0.985) { world.set(x, c.top + 1, z, 0x8d8a86, T.props + rnd()); }
+    else if (h > 0.95) world.set(x, c.top + 1, z, pick([0xf2d14b, 0xe86a8f, 0xffffff, 0xb98ce8]), T.props + rnd());
+  }
+  return { world, streamEdge: edge };
+}
+
+function buildMini(r, tOff) {
+  world = new World();
+  const rad = (x, z) => { const a = Math.atan2(z, x); return r * (0.85 + 0.3 * noise(Math.cos(a) * 1.5 + r * 7, Math.sin(a) * 1.5 + r)); };
+  const dep = (x, z, u) => Math.max(1, Math.round(1 + (1 - u ** 1.4) * r * 1.5 * (0.8 + 0.4 * noise(x * 0.4 + r, z * 0.4))));
+  const cols = makeColumns(rad, dep, Math.ceil(r * 1.3));
+  let minY = 0; for (const c of cols.values()) minY = Math.min(minY, -c.depth); minY -= 5;
+  emitUnderside(cols, y => tOff + ((y - minY) / (-1 - minY)) * 1.2 + rnd() * 0.2);
+  for (const c of cols.values()) world.set(c.x, 0, c.z, grassCol(c.x, c.z), tOff + 1.3 + c.u * 0.3 + rnd() * 0.1);
+  if (r >= 4) (rnd() < 0.5 ? pine : roundTree)(0, 0, 0, tOff + 1.8);
+  return world;
+}
+
+// ---------- renderer & scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+const DPR = Math.min(devicePixelRatio, 1.75);
+renderer.setPixelRatio(DPR);
 renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-document.body.appendChild(renderer.domElement);
+document.body.prepend(renderer.domElement);
 
-scene.add(new THREE.HemisphereLight(0xdff1ff, 0x5a6b4a, 0.9));
-const sun = new THREE.DirectionalLight(0xfff2dd, 1.6);
-sun.position.set(40, 70, 25);
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0xf0b5a0, 220, 760);
+const camera = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.5, 3000);
+
+const sunDir = new THREE.Vector3(-0.72, 0.42, -0.55).normalize();
+const sky = new THREE.Mesh(new THREE.SphereGeometry(1400, 32, 16), new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthWrite: false, fog: false,
+  uniforms: { top: { value: new THREE.Color(0x2f4f9a) }, mid: { value: new THREE.Color(0x9aa3d8) }, hor: { value: new THREE.Color(0xffbf8f) }, low: { value: new THREE.Color(0xc98fa6) }, sunDir: { value: sunDir } },
+  vertexShader: 'varying vec3 vD; void main(){ vD = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+  fragmentShader: `uniform vec3 top, mid, hor, low, sunDir; varying vec3 vD;
+    void main(){ vec3 d = normalize(vD); float h = d.y;
+      vec3 c = mix(hor, mid, smoothstep(0.0, 0.12, h));
+      c = mix(c, top, smoothstep(0.1, 0.5, h));
+      c = mix(c, low, 1.0 - smoothstep(-0.35, 0.0, h));
+      float s = max(dot(d, normalize(sunDir)), 0.0);
+      c += vec3(1.0, 0.55, 0.28) * pow(s, 6.0) * 0.55 + vec3(1.0, 0.8, 0.55) * pow(s, 1200.0) * 12.0;
+      gl_FragColor = vec4(c, 1.0); }`
+}));
+sky.frustumCulled = false;
+scene.add(sky);
+
+const sun = new THREE.DirectionalLight(0xffd3a1, 3.4);
+sun.position.copy(sunDir).multiplyScalar(160);
 sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
-Object.assign(sun.shadow.camera, { left: -45, right: 45, top: 45, bottom: -45, near: 1, far: 200 });
+sun.shadow.mapSize.set(4096, 4096);
+Object.assign(sun.shadow.camera, { left: -72, right: 72, top: 72, bottom: -72, near: 10, far: 420 });
+sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.03;
 scene.add(sun);
+scene.add(new THREE.HemisphereLight(0xbfd0ff, 0x6d5a86, 0.85));
+const rim = new THREE.DirectionalLight(0x8fa6ff, 0.5); rim.position.set(60, -20, 60); scene.add(rim);
 
-// ---- seeded random ----
-let seed = 7;
-const rnd = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
-const pick = a => a[Math.floor(rnd() * a.length)];
-
-// ---- build the voxel list ----
-const N = 42, HALF = N / 2;
-const vox = [];
-const add = (x, y, z, color, t0) => vox.push({ x: x - HALF + 0.5, y: y + 0.5, z: z - HALF + 0.5, color: new THREE.Color(color), t0 });
-
-const isRoad = v => v % 10 < 2;
-const dist = (x, z) => Math.hypot(x - HALF, z - HALF) / HALF;
-
-// ground: grass/sidewalk + roads with lane marks, ripples out from the center
-for (let x = 0; x < N; x++) for (let z = 0; z < N; z++) {
-  const t = dist(x, z) * 0.9 + rnd() * 0.25;
-  const rx = isRoad(x), rz = isRoad(z);
-  let c;
-  if (rx || rz) {
-    c = 0x3b3f46;
-    if (rx && !rz && x % 10 === 0 && z % 3 === 0) c = 0xf2d24b;
-    if (rz && !rx && z % 10 === 0 && x % 3 === 0) c = 0xf2d24b;
-  } else {
-    const lx = x % 10, lz = z % 10;
-    c = (lx === 2 || lx === 9 || lz === 2 || lz === 9) ? 0xc9c4b8 : (rnd() < 0.5 ? 0x6fbf5a : 0x64b04f);
+// ---------- instanced voxel layers ----------
+const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+const solidMat = new THREE.MeshStandardMaterial({ roughness: 0.86, metalness: 0 });
+const glowMat = new THREE.MeshBasicMaterial();
+const HIDDEN = new THREE.Matrix4().makeScale(0, 0, 0);
+const _m = new THREE.Matrix4(), _m2 = new THREE.Matrix4(), _p = new THREE.Vector3(), _q = new THREE.Quaternion(), _e = new THREE.Euler(), _s = new THREE.Vector3(), _c = new THREE.Color();
+const UP = new THREE.Vector3(0, 1, 0);
+const FC = { y: 0, sy: 1, sxz: 1, e: 0 };
+function fallCurve(k) {
+  if (k < 0.7) { const a = k / 0.7; FC.e = 1 - a; FC.y = DROP * (1 - a * a); FC.sy = FC.sxz = 1; }
+  else { const b = (k - 0.7) / 0.3, w = (1 - b) * (1 - b) * Math.cos(b * Math.PI * 2.5) * 0.3; FC.e = 0; FC.sy = 1 - w; FC.sxz = 1 + w * 0.5; FC.y = -w * 0.5; }
+  return FC;
+}
+class Layer {
+  constructor(w, parent) {
+    const list = [];
+    for (const v of w.m.values()) {
+      if (!v.keep && NB6.every(d => w.has(v.x + d[0], v.y + d[1], v.z + d[2]))) continue;
+      list.push(v);
+    }
+    list.sort((a, b) => a.t - b.t);
+    let ns = 0, ng = 0;
+    for (const v of list) {
+      v.i = v.glow ? ng++ : ns++;
+      v.dx = (rnd() - 0.5) * 9; v.dz = (rnd() - 0.5) * 9;
+      v.rx = (rnd() - 0.5) * 8; v.ry = (rnd() - 0.5) * 8; v.rz = (rnd() - 0.5) * 8;
+    }
+    const mk = (mat, n) => {
+      const m = new THREE.InstancedMesh(boxGeo, mat, Math.max(1, n));
+      m.count = n; m.castShadow = m.receiveShadow = true; m.frustumCulled = false;
+      m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); parent.add(m); return m;
+    };
+    this.solid = mk(solidMat, ns); this.glow = mk(glowMat, ng);
+    for (const v of list) {
+      let f = v.glow || 1;
+      if (!v.glow) {
+        if (v.y >= 0) { let n = 0; for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) if (w.has(v.x + dx, v.y + 1, v.z + dz)) n++; f = 1 - Math.min(0.42, n * 0.055); }
+        f *= 0.95 + hash(v.x * 3 + v.y * 17, v.z * 5 - v.y) * 0.1;
+      }
+      (v.glow ? this.glow : this.solid).setColorAt(v.i, _c.setHex(v.c).multiplyScalar(f));
+    }
+    this.list = list; this.reset();
   }
-  add(x, 0, z, c, t);
-}
-
-const bodyColors = [0xe9e4da, 0xd9a273, 0xb5c7d9, 0xf0c9a0, 0x9fb0c2, 0xe07a5f, 0x81b29a, 0xf2cc8f, 0xc8b6e2];
-const winColor = 0x2e4a6b, roofColor = 0x5b5f66;
-
-function building(x0, z0, w, d, h) {
-  const body = pick(bodyColors);
-  const lit = rnd() < 0.3 ? 0xffe08a : winColor;
-  for (let y = 1; y <= h; y++) for (let x = x0; x < x0 + w; x++) for (let z = z0; z < z0 + d; z++) {
-    const edgeX = x === x0 || x === x0 + w - 1, edgeZ = z === z0 || z === z0 + d - 1;
-    if (!edgeX && !edgeZ && y < h) continue;           // hollow inside
-    let c = body;
-    if (y === h) c = roofColor;
-    else if (y % 2 === 0 && !(edgeX && edgeZ) && y > 1) c = rnd() < 0.15 ? 0xffe08a : lit;
-    if (y === 1 && !(edgeX && edgeZ) && (x === x0 + (w >> 1) || z === z0 + (d >> 1))) c = 0x4a3b2f; // doors
-    add(x, y, z, c, 1.1 + y * (5.2 / 16) + rnd() * 0.35);
+  reset() {
+    for (const m of [this.solid, this.glow]) { for (let i = 0; i < m.count; i++) m.setMatrixAt(i, HIDDEN); m.instanceMatrix.needsUpdate = true; }
+    this.next = 0; this.active = []; this.landed = 0;
   }
-  // rooftop detail
-  if (h > 6 && rnd() < 0.6) add(x0 + (w >> 1), h + 1, z0 + (d >> 1), 0x8a8f96, 1.1 + (h + 1) * (5.2 / 16) + 0.2);
-}
-
-function tree(x, z) {
-  const t = 6.3 + rnd() * 0.8;
-  add(x, 1, z, 0x7a5232, t);
-  add(x, 2, z, 0x7a5232, t + 0.1);
-  for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) add(x + dx, 3, z + dz, 0x3f9a3a, t + 0.25 + rnd() * 0.1);
-  add(x, 4, z, 0x4fae45, t + 0.4);
-}
-
-// lots: 8x8 interiors between roads, each split into 4 parcels of 3x3 buildings
-for (let bx = 0; bx < N; bx += 10) for (let bz = 0; bz < N; bz += 10) {
-  if (bx + 9 >= N || bz + 9 >= N) continue;
-  const center = 1 - dist(bx + 5, bz + 5);              // taller toward the middle
-  const park = rnd() < 0.12;
-  for (let px = 0; px < 2; px++) for (let pz = 0; pz < 2; pz++) {
-    const x0 = bx + 3 + px * 3 + (px ? 1 : 0), z0 = bz + 3 + pz * 3 + (pz ? 1 : 0);
-    if (park) { if (rnd() < 0.85) tree(x0 + 1, z0 + 1); continue; }
-    const h = Math.max(2, Math.round(2 + center * 12 * (0.5 + rnd() * 0.7)));
-    building(x0, z0, 3, 3, Math.min(h, 16));
+  update(t) {
+    const list = this.list, A = this.active;
+    while (this.next < list.length && list[this.next].t <= t) A.push(list[this.next++]);
+    if (!A.length) return;
+    let w = 0;
+    for (let j = 0; j < A.length; j++) {
+      const v = A[j], k = (t - v.t) / FALL, mesh = v.glow ? this.glow : this.solid;
+      if (k >= 1) { mesh.setMatrixAt(v.i, _m.makeTranslation(v.x, v.y + 0.5, v.z)); this.landed++; continue; }
+      const f = fallCurve(k), e2 = f.e * f.e;
+      _p.set(v.x + v.dx * e2, v.y + 0.5 + f.y, v.z + v.dz * e2);
+      _q.setFromEuler(_e.set(v.rx * f.e, v.ry * f.e, v.rz * f.e));
+      mesh.setMatrixAt(v.i, _m.compose(_p, _q, _s.set(f.sxz, f.sy, f.sxz)));
+      A[w++] = v;
+    }
+    A.length = w;
+    this.solid.instanceMatrix.needsUpdate = true; this.glow.instanceMatrix.needsUpdate = true;
   }
 }
-// a few street trees on sidewalks
-for (let i = 0; i < 18; i++) {
-  const bx = Math.floor(rnd() * 4) * 10, bz = Math.floor(rnd() * 4) * 10;
-  const side = Math.floor(rnd() * 4), k = 3 + Math.floor(rnd() * 6);
-  const p = [[bx + 2, bz + k], [bx + 9, bz + k], [bx + k, bz + 2], [bx + k, bz + 9]][side];
-  if (p[0] < N - 1 && p[1] < N - 1) add(p[0], 1, p[1], 0x3f9a3a, 6.5 + rnd() * 1.2);
-}
 
-// ---- instanced mesh ----
-const geo = new THREE.BoxGeometry(0.98, 0.98, 0.98);
-const mat = new THREE.MeshStandardMaterial({ roughness: 0.8, metalness: 0.05 });
-const mesh = new THREE.InstancedMesh(geo, mat, vox.length);
-mesh.castShadow = mesh.receiveShadow = true;
-mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-vox.forEach((v, i) => {
-  mesh.setColorAt(i, v.color);
-  v.spin = new THREE.Vector3(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).multiplyScalar(6);
+// ---------- build everything ----------
+const island = new THREE.Group(); scene.add(island);
+const main = buildMain();
+const layers = [new Layer(main.world, island)];
+const MINIS = [[-70, -6, 30, 5.5], [62, 10, -42, 4], [-20, -26, 74, 6], [-52, 16, -60, 3.5], [80, -12, 16, 3]];
+const minis = MINIS.map(([x, y, z, r], i) => {
+  const g = new THREE.Group(); g.position.set(x, y, z); scene.add(g);
+  layers.push(new Layer(buildMini(r, 0.3 + i * 0.25), g));
+  return { g, y };
 });
-scene.add(mesh);
 
-const m = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(), p = new THREE.Vector3(), s = new THREE.Vector3();
-const bounce = t => {
-  const n = 7.5625, d = 2.75;
-  if (t < 1 / d) return n * t * t;
-  if (t < 2 / d) return n * (t -= 1.5 / d) * t + 0.75;
-  if (t < 2.5 / d) return n * (t -= 2.25 / d) * t + 0.9375;
-  return n * (t -= 2.625 / d) * t + 0.984375;
-};
+// windmill blades
+const blades = new THREE.Group();
+{
+  const frame = new THREE.MeshStandardMaterial({ color: 0x6b4a33, roughness: 0.9 }), cloth = new THREE.MeshStandardMaterial({ color: 0xf1e7d2, roughness: 0.9 });
+  const hub = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.7, 0.7), frame); hub.castShadow = true; blades.add(hub);
+  for (let k = 0; k < 4; k++) {
+    const arm = new THREE.Group(); arm.rotation.x = k * Math.PI / 2;
+    const spar = new THREE.Mesh(new THREE.BoxGeometry(0.22, 5.4, 0.22), frame); spar.position.y = 2.7;
+    const sail = new THREE.Mesh(new THREE.BoxGeometry(0.12, 3.9, 1.25), cloth); sail.position.set(0, 3.2, 0.66);
+    spar.castShadow = sail.castShadow = true; arm.add(spar, sail); blades.add(arm);
+  }
+  island.add(blades);
+}
+const MILL_PIVOT = new THREE.Vector3(MILL.x + 2.0, 5.9, MILL.z);
 
-let start = performance.now();
-const restart = () => (start = performance.now());
-addEventListener('click', restart);
-addEventListener('keydown', ev => ev.key.toLowerCase() === 'r' && restart());
+// cars
+const LOOPS = [[-26, 26, -26, 26], [-13, 13, -13, 13], [-26, -13, -26, 26], [13, 26, -26, 26], [-26, 26, 13, 26], [-26, 26, -26, -13]];
+function loopPos(l, s) {
+  const a = l[1] - l[0], b = l[3] - l[2], P = 2 * (a + b); s = ((s % P) + P) % P;
+  if (s < a) return [l[0] + s, l[2]];
+  if ((s -= a) < b) return [l[1], l[2] + s];
+  if ((s -= b) < a) return [l[1] - s, l[3]];
+  return [l[0], l[3] - (s - a)];
+}
+const NC = 26;
+const mkCar = (geo, mat, n) => { const m = new THREE.InstancedMesh(geo, mat, n); m.castShadow = true; m.frustumCulled = false; island.add(m); return m; };
+const carBody = mkCar(new THREE.BoxGeometry(0.95, 0.5, 1.8).translate(0, 0.45, 0), new THREE.MeshStandardMaterial({ roughness: 0.45, metalness: 0.1 }), NC);
+const carCab = mkCar(new THREE.BoxGeometry(0.8, 0.42, 0.95).translate(0, 0.9, -0.12), new THREE.MeshStandardMaterial({ color: 0x2b3a4a, roughness: 0.2, metalness: 0.3 }), NC);
+const carHead = mkCar(new THREE.BoxGeometry(0.78, 0.14, 0.06).translate(0, 0.5, 0.91), new THREE.MeshBasicMaterial({ color: new THREE.Color(0xfff1cc).multiplyScalar(2.4) }), NC);
+const carTail = mkCar(new THREE.BoxGeometry(0.78, 0.14, 0.06).translate(0, 0.5, -0.91), new THREE.MeshBasicMaterial({ color: new THREE.Color(0xff3a2c).multiplyScalar(2) }), NC);
+const carWheel = mkCar(new THREE.BoxGeometry(1.02, 0.34, 0.42).translate(0, 0.17, 0), new THREE.MeshStandardMaterial({ color: 0x1d1f24, roughness: 0.9 }), NC * 2);
+const WF = new THREE.Matrix4().makeTranslation(0, 0, 0.55), WB = new THREE.Matrix4().makeTranslation(0, 0, -0.55);
+const CAR_COLS = [0xe8e4da, 0xd94f3d, 0x2f6db5, 0xf2c14e, 0x3a3d44, 0x4caf7a, 0xf28c38, 0x8e5cc2, 0x5bc0de];
+const cars = [];
+for (let i = 0; i < NC; i++) {
+  const loop = LOOPS[i % LOOPS.length], P = 2 * (loop[1] - loop[0] + loop[3] - loop[2]);
+  const s0 = (Math.floor(i / LOOPS.length) / Math.ceil(NC / LOOPS.length) + rnd() * 0.08) * P;
+  cars.push({ loop, s0, s: s0, dir: i & 1 ? 1 : -1, speed: range(4.5, 7), t0: T.cars + rnd() * 0.4, spin: (rnd() - 0.5) * 6 });
+  carBody.setColorAt(i, _c.setHex(pick(CAR_COLS)));
+}
+function updateCars(t, dt) {
+  cars.forEach((c, i) => {
+    const k = (t - c.t0) / FALL;
+    if (k <= 0) { for (const m of [carBody, carCab, carHead, carTail]) m.setMatrixAt(i, HIDDEN); carWheel.setMatrixAt(2 * i, HIDDEN); carWheel.setMatrixAt(2 * i + 1, HIDDEN); return; }
+    if (k >= 1) c.s += c.speed * c.dir * dt;
+    const p = loopPos(c.loop, c.s), pa = loopPos(c.loop, c.s + c.dir * 0.7), pb = loopPos(c.loop, c.s - c.dir * 0.7);
+    let fx = pa[0] - pb[0], fz = pa[1] - pb[1]; const fl = Math.hypot(fx, fz) || 1; fx /= fl; fz /= fl;
+    let y = 1, sy = 1, sxz = 1, spin = 0;
+    if (k < 1) { const f = fallCurve(k); y += f.y; sy = f.sy; sxz = f.sxz; spin = c.spin * f.e; }
+    _q.setFromAxisAngle(UP, Math.atan2(fx, fz) + spin);
+    _m.compose(_p.set(p[0] - fz * 0.75, y, p[1] + fx * 0.75), _q, _s.set(sxz, sy, sxz));
+    for (const m of [carBody, carCab, carHead, carTail]) m.setMatrixAt(i, _m);
+    carWheel.setMatrixAt(2 * i, _m2.multiplyMatrices(_m, WF)); carWheel.setMatrixAt(2 * i + 1, _m2.multiplyMatrices(_m, WB));
+  });
+  for (const m of [carBody, carCab, carHead, carTail, carWheel]) m.instanceMatrix.needsUpdate = true;
+}
+
+// water: waterfall + fountain spray
+const PW = 340, PF = 90;
+const drops = new THREE.InstancedMesh(new THREE.BoxGeometry(0.42, 0.42, 0.42), new THREE.MeshStandardMaterial({ color: 0xd8f3ff, emissive: 0x4f86a3, roughness: 0.3 }), PW + PF);
+drops.frustumCulled = false; island.add(drops);
+const parts = Array.from({ length: PW + PF }, (_, i) => ({ fall: i < PW }));
+function spawn(p) {
+  if (p.fall) { p.x = main.streamEdge + 0.4; p.y = 0.7; p.z = (rnd() - 0.5) * 2.6; p.vx = 1.4 + rnd() * 1.3; p.vy = 0.3 + rnd() * 0.6; p.vz = (rnd() - 0.5) * 0.7; }
+  else { const a = rnd() * Math.PI * 2, v = 0.6 + rnd() * 1.1; p.x = 0; p.y = 3.6; p.z = 0; p.vx = Math.cos(a) * v; p.vz = Math.sin(a) * v; p.vy = 3.6 + rnd() * 1.6; }
+}
+function resetDrops() { parts.forEach(p => { spawn(p); p.delay = rnd() * (p.fall ? 1.6 : 1.0); }); }
+function updateDrops(t, dt) {
+  const k = t - T.water;
+  parts.forEach((p, i) => {
+    if (k < p.delay) { drops.setMatrixAt(i, HIDDEN); return; }
+    p.vy -= (p.fall ? 15 : 11) * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
+    if (p.fall) { p.vz *= 1 + dt * 0.4; if (p.y < -48) spawn(p); }
+    else if (p.y < 1.4) spawn(p);
+    const sc = p.fall ? Math.max(0, Math.min(1, (p.y + 48) / 14)) * (1 + Math.min(0.8, -p.y * 0.02)) : 0.7;
+    drops.setMatrixAt(i, _m.compose(_p.set(p.x, p.y, p.z), _q.identity(), _s.setScalar(sc)));
+  });
+  drops.instanceMatrix.needsUpdate = true;
+}
+
+// clouds: stacked voxel puffs
+const clouds = new THREE.InstancedMesh(boxGeo, new THREE.MeshStandardMaterial({ color: 0xfff6f0, roughness: 1, emissive: 0x6b4656 }), 2600);
+{
+  let n = 0;
+  const put = (x, y, z, sx, sy, sz) => { if (n < 2600) clouds.setMatrixAt(n++, _m.compose(_p.set(x, y + sy / 2, z), _q.identity(), _s.set(sx, sy, sz))); };
+  const cloud = (cx, cy, cz, S) => {
+    const w = irange(3, 6), d = irange(2, 4);
+    for (let i = 0; i < w; i++) for (let j = 0; j < d; j++) {
+      if (rnd() < 0.18) continue;
+      const x = cx + (i - w / 2) * S, z = cz + (j - d / 2) * S, mid = 1 - Math.abs(i - (w - 1) / 2) / w - Math.abs(j - (d - 1) / 2) / (d * 1.5);
+      put(x, cy, z, S, S * range(0.5, 0.8), S);
+      if (mid > 0.35 && rnd() < 0.8) put(x + range(-0.2, 0.2) * S, cy + S * 0.5, z, S * 0.9, S * range(0.5, 0.9), S * 0.9);
+      if (mid > 0.6 && rnd() < 0.6) put(x, cy + S, z, S * 0.75, S * range(0.4, 0.7), S * 0.75);
+    }
+  };
+  for (let i = 0; i < 150; i++) { const a = rnd() * Math.PI * 2, r = 70 + Math.sqrt(rnd()) * 520; cloud(Math.cos(a) * r, -95 + rnd() * 10, Math.sin(a) * r, range(7, 12)); }
+  for (let c = 0; c < 16; c++) {
+    const a = rnd() * Math.PI * 2, high = c % 4 === 0, r = high ? range(190, 300) : range(85, 210), y = high ? range(50, 85) : range(-60, -28);
+    cloud(Math.cos(a) * r, y, Math.sin(a) * r, range(3, 5.5));
+  }
+  clouds.count = n;
+}
+scene.add(clouds);
+
+// ---------- post ----------
+const composer = new EffectComposer(renderer);
+composer.setPixelRatio(DPR);
+composer.addPass(new RenderPass(scene, camera));
+composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.32, 0.35, 1.3));
+composer.addPass(new OutputPass());
+
+// ---------- camera ----------
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true; controls.minDistance = 30; controls.maxDistance = 280; controls.autoRotateSpeed = 0.35;
+const camTarget = new THREE.Vector3();
+let userCam = false;
+controls.addEventListener('start', () => { if (!userCam) { userCam = true; controls.target.copy(camTarget); controls.autoRotate = true; } });
+function scriptCam(t) {
+  const far = Math.min(2.3, Math.max(1, 1.45 / camera.aspect)), e = smooth(0.3, 5.5, t);
+  const a = -2.05 + t * 0.075, r = (142 - 24 * smooth(0, 9, t)) * far, h = (-6 + 58 * e) * Math.min(far, 1.4);
+  camera.position.set(Math.cos(a) * r, h, Math.sin(a) * r);
+  camTarget.set(0, -12 + 14 * e, 0);
+  camera.lookAt(camTarget);
+}
+
+// ---------- loop ----------
+const stat = document.getElementById('stat');
+const total = layers.reduce((s, l) => s + l.list.length, 0) + cars.length;
+const fmt = n => n.toLocaleString('en-US');
+let startT = performance.now(), last = startT, doneAt = null;
+function restart() {
+  startT = performance.now(); doneAt = null; userCam = false; controls.autoRotate = false;
+  layers.forEach(l => l.reset()); cars.forEach(c => (c.s = c.s0)); resetDrops(); blades.rotation.x = 0;
+}
+resetDrops();
+document.getElementById('replay').addEventListener('click', restart);
+addEventListener('keydown', ev => { if (ev.key === 'r' || ev.key === 'R') restart(); });
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
-  renderer.setSize(innerWidth, innerHeight);
+  renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight);
 });
 
-renderer.setAnimationLoop(() => {
-  const t = (performance.now() - start) / 1000;
-  for (let i = 0; i < vox.length; i++) {
-    const v = vox[i];
-    const k = (t - v.t0) / FALL;
-    if (k <= 0) { s.setScalar(0); p.set(v.x, v.y + DROP, v.z); q.identity(); }
-    else if (k >= 1) { s.setScalar(1); p.set(v.x, v.y, v.z); q.identity(); }
-    else {
-      const f = bounce(k), r = 1 - Math.min(1, k * 1.6);
-      s.setScalar(1);
-      p.set(v.x, v.y + DROP * (1 - f), v.z);
-      q.setFromEuler(e.set(v.spin.x * r, v.spin.y * r, v.spin.z * r));
-    }
-    mesh.setMatrixAt(i, m.compose(p, q, s));
-  }
-  mesh.instanceMatrix.needsUpdate = true;
+renderer.setAnimationLoop(now => {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  const t = (now - startT) / 1000, g = now / 1000;
+  for (const l of layers) l.update(t);
+  updateCars(t, dt); updateDrops(t, dt);
 
-  const a = 0.7 + t * 0.12;
-  const r = 64 - Math.min(t, DURATION) * 1.2;
-  camera.position.set(Math.cos(a) * r, 30 + Math.min(t, DURATION) * 1.2, Math.sin(a) * r);
-  camera.lookAt(0, 4, 0);
-  renderer.render(scene, camera);
+  const km = (t - T.mill) / FALL;
+  blades.visible = km > 0;
+  if (km > 0) { const f = fallCurve(Math.min(km, 1)); blades.position.set(MILL_PIVOT.x, MILL_PIVOT.y + (km < 1 ? f.y : 0), MILL_PIVOT.z); blades.rotation.x += dt * 1.1 * smooth(T.mill + 1, T.mill + 3, t); }
+
+  island.position.y = Math.sin(g * 0.55) * 0.7;
+  island.rotation.z = Math.sin(g * 0.33) * 0.006; island.rotation.x = Math.cos(g * 0.27) * 0.005;
+  minis.forEach((m, i) => (m.g.position.y = m.y + Math.sin(g * 0.7 + i * 1.7) * 1.1));
+  clouds.rotation.y += dt * 0.006;
+
+  if (userCam) controls.update(); else scriptCam(t);
+  sky.position.copy(camera.position);
+
+  const landed = layers.reduce((s, l) => s + l.landed, 0) + cars.reduce((s, c) => s + (t > c.t0 + FALL ? 1 : 0), 0);
+  if (landed >= total && doneAt === null) doneAt = t;
+  const txt = doneAt !== null ? `${fmt(total)} blocks · built in ${doneAt.toFixed(1)} s` : `${fmt(landed)} / ${fmt(total)} blocks · ${t.toFixed(1)} s`;
+  if (stat.textContent !== txt) stat.textContent = txt;
+  composer.render();
 });
+}
 </script>
 </body>
 </html>
